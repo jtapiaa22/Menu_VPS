@@ -5,7 +5,7 @@
 
 # ------------------- CONFIG (edita aca) -------------------
 GITHUB_USER="jtapiaa22"
-GITHUB_REPO="JgXeinz-VPN"
+GITHUB_REPO="Menu_VPS"
 BRANCH="main"
 VPN_GROUP="jgxvpn"
 # ----------------------------------------------------------

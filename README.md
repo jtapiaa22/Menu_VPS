@@ -13,7 +13,7 @@ En el VPS, como root (`sudo -i`):
 
 ```bash
 apt-get update -y && apt-get install -y curl
-bash <(curl -fsSL https://raw.githubusercontent.com/jtapiaa22/JgXeinz-VPN/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/jtapiaa22/Menu_VPS/main/install.sh)
 ```
 
 El instalador pide una **KEY**. Si la key está en `keys.txt`, instala el panel.

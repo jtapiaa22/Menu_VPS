@@ -2,14 +2,14 @@
 #==============================================================
 #  JgXeinz VPN  -  Panel de administracion
 #  Compatible: Ubuntu 22.04 / 24.04 / 26.04 - Debian 12 / 13
-#  Repo: https://github.com/jtapiaa22/JgXeinz-VPN
+#  Repo: https://github.com/jtapiaa22/Menu_VPS
 #==============================================================
 
 # ------------------- CONFIG (edita aca) -------------------
 PANEL_NAME="JgXeinz VPN"
 VERSION="1.1"
 UDPGW_PORT="7300"
-REPO="https://raw.githubusercontent.com/jtapiaa22/JgXeinz-VPN/main"
+REPO="https://raw.githubusercontent.com/jtapiaa22/Menu_VPS/main"
 # ----------------------------------------------------------
 
 DIR="/etc/jgxeinz"
@@ -1582,9 +1582,9 @@ actualizar(){
   banner "ACTUALIZAR PANEL"
   echo -e "${YELLOW}Descargando ultima version...${NC}"
   local sha base
-  sha=$(curl -fsSL "https://api.github.com/repos/jtapiaa22/JgXeinz-VPN/commits/main?t=$(date +%s)" 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -1)
+  sha=$(curl -fsSL "https://api.github.com/repos/jtapiaa22/Menu_VPS/commits/main?t=$(date +%s)" 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -1)
   if [[ -n "$sha" ]]; then
-    base="https://raw.githubusercontent.com/jtapiaa22/JgXeinz-VPN/$sha"
+    base="https://raw.githubusercontent.com/jtapiaa22/Menu_VPS/$sha"
   else
     base="$REPO"
   fi
