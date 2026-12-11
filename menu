@@ -7,7 +7,7 @@
 
 # ------------------- CONFIG (edita aca) -------------------
 PANEL_NAME="JgXeinz VPN"
-VERSION="1.1"
+VERSION="2.0"
 UDPGW_PORT="7300"
 REPO="https://raw.githubusercontent.com/jtapiaa22/Menu_VPS/main"
 # ----------------------------------------------------------
@@ -155,6 +155,11 @@ gen_cuenta(){
       echo " BADVPN (voz/UDP) : va por dentro del tunel SSH."
       echo "   En HTTP Custom activa 'UDPGW' con el puerto $badp."
     fi
+    if udpc_on; then
+      echo "----------------------------------------------"
+      echo " UDP CUSTOM (modo 'UDP Custom', va por la IP):"
+      echo "   $ip:1-65535@$user:$pass"
+    fi
     echo "=============================================="
   } | tee "$f"
   chmod 600 "$f" 2>/dev/null
@@ -284,6 +289,21 @@ monitor_online(){
         printf " %-15s ${RED}%-9s${NC} %-7s %-8s%b\n" "$user" "offline" "0/$limite" "${mb}MB" "$tag"
       fi
     done < <(all_panel_users)
+    if xr_on && [[ -s "$XR_USERS" ]]; then
+      hr
+      printf "${WHITE} %-15s %-9s %-7s %-8s${NC}\n" "V2RAY" "ESTADO" "IPs" "DATOS"
+      local xn xo xmb xv
+      while read -r xn xo xmb xv; do
+        if [[ "$xv" == 1 ]]; then
+          printf " %-15s ${RED}%-9s${NC} %-7s %-8s\n" "$xn" "vencida" "-" "${xmb}MB"
+        elif [[ "$xo" -gt 0 ]]; then
+          printf " ${GREEN}%-15s %-9s %-7s %-8s${NC}\n" "$xn" "ONLINE" "$xo" "${xmb}MB"
+          on=$((on+1))
+        else
+          printf " %-15s ${RED}%-9s${NC} %-7s %-8s\n" "$xn" "offline" "0" "${xmb}MB"
+        fi
+      done < <(xr_monitor_rows)
+    fi
     hr
     echo -e " ${WHITE}Online: ${GREEN}$on${NC}   ${YELLOW}(se actualiza cada 3s - apreta 'q' para salir)${NC}"
     read -t 3 -n 1 -s k
@@ -512,6 +532,447 @@ badvpn_mgr(){
       1) read -rp "Puerto (ej: 7300): " p; [[ "$p" =~ ^[0-9]+$ ]] && badvpn_on "$p" || echo -e "${RED}Puerto invalido${NC}"; pause;;
       2) read -rp "Puerto a quitar: " p; systemctl disable --now jgx-badvpn@"$p" >/dev/null 2>&1; echo -e "${GREEN}Quitado${NC}"; pause;;
       0) break;;
+    esac
+  done
+}
+
+# --------------------------------------------------------------
+#  UDP CUSTOM (ePro, el modo "UDP Custom" de HTTP Custom)
+# --------------------------------------------------------------
+# Servidor tipo Hysteria (QUIC/UDP). Valida con PAM, o sea con los mismos
+# usuarios y contrasenas del panel. Escucha en 36712 y el propio binario
+# arma reglas de iptables para recibir UDP en TODOS los puertos (1-65535),
+# menos los excluidos. Binario oficial del repo http-custom/udp-custom,
+# fijado a un commit y verificado por sha256.
+UDPC_DIR="$DIR/udp"
+UDPC_BIN="$UDPC_DIR/udp-custom"
+UDPC_PORT="36712"
+UDPC_URL="https://raw.githubusercontent.com/http-custom/udp-custom/fcf839259e623af001cfa85fe1e1e343c58df264/bin/udp-custom-linux-amd64"
+UDPC_SHA="2a1b5584c7947feb5a02e847e09795751024f63ce7137a353c2b9c2a4282d636"
+
+udpc_on(){ systemctl is-active --quiet jgx-udpcustom 2>/dev/null; }
+udpc_excl(){ cat "$UDPC_DIR/exclude" 2>/dev/null || echo "53,5300"; }
+
+udpc_install(){
+  [[ "$(uname -m)" == "x86_64" ]] || { echo -e "${RED}UDP Custom solo corre en x86_64${NC}"; return 1; }
+  mkdir -p "$UDPC_DIR"
+  if [[ ! -x "$UDPC_BIN" ]] || ! echo "$UDPC_SHA  $UDPC_BIN" | sha256sum -c --status 2>/dev/null; then
+    echo -e "${YELLOW}Descargando UDP Custom...${NC}"
+    curl -fsSL "$UDPC_URL" -o "$UDPC_BIN.new" || { rm -f "$UDPC_BIN.new"; echo -e "${RED}No se pudo descargar${NC}"; return 1; }
+    if ! echo "$UDPC_SHA  $UDPC_BIN.new" | sha256sum -c --status; then
+      rm -f "$UDPC_BIN.new"; echo -e "${RED}El binario descargado no coincide (sha256). Cancelado.${NC}"; return 1
+    fi
+    mv "$UDPC_BIN.new" "$UDPC_BIN"; chmod 755 "$UDPC_BIN"
+  fi
+  cat > "$UDPC_DIR/config.json" <<EOF
+{
+  "listen": ":$UDPC_PORT",
+  "stream_buffer": 33554432,
+  "receive_buffer": 83886080,
+  "auth": {
+    "mode": "passwords"
+  }
+}
+EOF
+  # limpia las reglas nat que deja el binario (al parar y antes de arrancar,
+  # asi no se duplican con las que restaura netfilter-persistent al reiniciar)
+  cat > "$UDPC_DIR/clean.sh" <<'EOF'
+#!/bin/bash
+EX="$(cat /etc/jgxeinz/udp/exclude 2>/dev/null || echo 53,5300)"
+iptables -t nat -S PREROUTING 2>/dev/null | while read -r r; do
+  del=0
+  [[ "$r" == *":36712"* ]] && del=1
+  if [[ "$r" == *"-p udp"* && "$r" =~ -j\ (ACCEPT|RETURN) ]]; then
+    for p in ${EX//,/ }; do [[ "$r" == *"--dport $p "* || "$r" == *"--dport $p" ]] && del=1; done
+  fi
+  [[ $del == 1 ]] && eval "iptables -t nat ${r/#-A /-D }" 2>/dev/null
+done
+exit 0
+EOF
+  chmod 755 "$UDPC_DIR/clean.sh"
+  [[ -f "$UDPC_DIR/exclude" ]] || echo "53,5300" > "$UDPC_DIR/exclude"
+  cat > /etc/systemd/system/jgx-udpcustom.service /etc/systemd/system/jgx-xray-exp.timer /etc/systemd/system/jgx-xray-exp.service /etc/systemd/system/jgx-adguard.service <<EOF
+[Unit]
+Description=JgXeinz UDP Custom
+After=network-online.target
+Wants=network-online.target
+[Service]
+WorkingDirectory=$UDPC_DIR
+ExecStartPre=$UDPC_DIR/clean.sh
+ExecStart=$UDPC_BIN server --config $UDPC_DIR/config.json --exclude $(udpc_excl)
+ExecStopPost=$UDPC_DIR/clean.sh
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  return 0
+}
+
+udpc_mgr(){
+  while true; do
+    banner "UDP CUSTOM"
+    local ip host; ip=$(get_ip); host=$(cat "$DIR/domain" 2>/dev/null); [[ -z "$host" ]] && host="$ip"
+    if udpc_on; then
+      echo -e " Estado: ${GREEN}ACTIVADO${NC}   Puertos: ${GREEN}1-65535/udp${NC}"
+      echo -e " Excluidos: ${GRAY}$(udpc_excl)${NC}\n"
+      echo -e " En HTTP Custom (modo ${CYAN}UDP Custom${NC}):"
+      echo -e "   ${GREEN}$ip:1-65535@usuario:contrasena${NC}"
+      echo -e " ${GRAY}Usa los mismos usuarios del panel. Va directo a la IP (no por Cloudflare).${NC}\n"
+      echo -e "${YELLOW}[1]${NC} Reiniciar"
+      echo -e "${YELLOW}[2]${NC} Cambiar puertos excluidos"
+      echo -e "${YELLOW}[3]${NC} Ver log"
+      echo -e "${YELLOW}[4]${NC} Desactivar"
+    else
+      echo -e " Estado: ${RED}DESACTIVADO${NC}\n"
+      echo -e " Tunel por UDP: aguanta mejor la perdida de paquetes del 4G"
+      echo -e " y suele dar menos picos de ping en juegos que SSH + UDPGW."
+      echo -e " ${GRAY}Si te conectas sin saldo, puede que tu operadora no lo deje pasar: hay que probar.${NC}\n"
+      echo -e "${YELLOW}[1]${NC} Activar"
+    fi
+    echo -e "${YELLOW}[0]${NC} Volver"
+    echo ""; read -rp "Opcion: " o
+    if udpc_on; then
+      case $o in
+        1) systemctl restart jgx-udpcustom; sleep 1
+           udpc_on && echo -e "${GREEN}Reiniciado${NC}" || echo -e "${RED}No arranco. Mira el log (opcion 3)${NC}"; pause;;
+        2) echo -e "\nPuertos UDP que NO toma UDP Custom (separados por coma)."
+           echo -e "${GRAY}Deja 53,5300 si mas adelante vas a usar SlowDNS.${NC}"
+           read -rp "Excluir [$(udpc_excl)]: " ex
+           [[ -z "$ex" ]] && { pause; continue; }
+           [[ "$ex" =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo -e "${RED}Formato invalido (ej: 53,5300)${NC}"; pause; continue; }
+           systemctl stop jgx-udpcustom
+           echo "$ex" > "$UDPC_DIR/exclude"
+           udpc_install >/dev/null && systemctl start jgx-udpcustom
+           echo -e "${GREEN}Listo${NC}"; pause;;
+        3) echo ""; journalctl -u jgx-udpcustom -n 30 --no-pager 2>/dev/null; pause;;
+        4) systemctl disable --now jgx-udpcustom >/dev/null 2>&1
+           "$UDPC_DIR/clean.sh" 2>/dev/null
+           netfilter-persistent save >/dev/null 2>&1
+           echo -e "${GREEN}UDP Custom desactivado${NC}"; pause;;
+        0) break;;
+        *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
+      esac
+    else
+      case $o in
+        1) udpc_install || { pause; continue; }
+           systemctl enable --now jgx-udpcustom >/dev/null 2>&1
+           sleep 2
+           if udpc_on; then
+             echo -e "\n${GREEN}UDP Custom activo.${NC}"
+             echo -e "En HTTP Custom elegi el modo ${CYAN}UDP Custom${NC} y pone:"
+             echo -e "   ${GREEN}$ip:1-65535@usuario:contrasena${NC}"
+             echo -e "${YELLOW}Si tu proveedor tiene firewall (LightNode: pestana Cortafuegos),"
+             echo -e "abri UDP 1-65535 ahi.${NC}"
+           else
+             echo -e "\n${RED}No arranco. Log:${NC}"; journalctl -u jgx-udpcustom -n 15 --no-pager 2>/dev/null
+           fi
+           pause;;
+        0) break;;
+        *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
+      esac
+    fi
+  done
+}
+
+# --------------------------------------------------------------
+#  XRAY (VLESS sobre WebSocket)
+# --------------------------------------------------------------
+# Xray escucha solo en 127.0.0.1:10080. No abre puertos nuevos: el proxy
+# WebSocket del panel (el del puerto 80, etc.) le pasa las conexiones que
+# traen su ruta secreta. Asi va por el mismo puerto, dominio y payload.
+# Las cuentas son UUIDs propios (no los usuarios del panel).
+XR_DIR="$DIR/xray"
+XR_USERS="$XR_DIR/users"     # nombre uuid vencimiento(YYYY-MM-DD)
+XR_CONF="/usr/local/etc/xray/config.json"
+XR_PORT="10080"
+XR_PORT_HU="10081"       # VLESS sobre HTTPUpgrade (misma cuenta, ruta <ruta>-hu)
+XR_API="10085"          # API de estadisticas (solo local)
+XR_INSTALLER="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+
+xr_on(){ systemctl is-active --quiet xray 2>/dev/null; }
+xr_path(){ cat "$XR_DIR/path" 2>/dev/null; }
+
+# genera el config con las cuentas vigentes y reinicia xray
+xray_apply(){
+  [[ -x /usr/local/bin/xray ]] || return 1
+  # locales: si no, pisan las variables de quien llama (xray_mgr) y el link sale vacio
+  local hoy clients="" n=0 name uuid exp; hoy=$(date +%Y-%m-%d)
+  touch "$XR_USERS"
+  while read -r name uuid exp; do
+    [[ -z "$uuid" ]] && continue
+    [[ -n "$exp" && "$exp" < "$hoy" ]] && continue
+    clients+="${clients:+,}{\"id\":\"$uuid\",\"email\":\"$name\"}"; n=$((n+1))
+  done < "$XR_USERS"
+  mkdir -p "$(dirname "$XR_CONF")"
+  cat > "$XR_CONF" <<EOF
+{
+  "log": { "loglevel": "warning" },
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": $XR_PORT,
+    "protocol": "vless",
+    "settings": { "clients": [ $clients ], "decryption": "none" },
+    "streamSettings": {
+      "network": "ws",
+      "wsSettings": { "path": "$(xr_path)", "heartbeatPeriod": 30 },
+      "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
+    },
+    "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
+  }, {
+    "listen": "127.0.0.1",
+    "port": $XR_PORT_HU,
+    "protocol": "vless",
+    "settings": { "clients": [ $clients ], "decryption": "none" },
+    "streamSettings": {
+      "network": "httpupgrade",
+      "httpupgradeSettings": { "path": "$(xr_path)-hu" },
+      "sockopt": { "trustedXForwardedFor": ["X-Forwarded-For"] }
+    },
+    "sniffing": { "enabled": true, "destOverride": ["http", "tls"] }
+  }],
+  "stats": {},
+  "api": { "tag": "api", "listen": "127.0.0.1:$XR_API", "services": ["StatsService"] },
+  "policy": { "levels": { "0": { "statsUserUplink": true, "statsUserDownlink": true, "statsUserOnline": true } } },
+  "outbounds": [
+    { "protocol": "freedom", "tag": "direct" },
+    { "protocol": "blackhole", "tag": "block" }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      { "type": "field", "ip": ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fc00::/7", "fe80::/10"], "outboundTag": "block" },
+      { "type": "field", "port": "25", "outboundTag": "block" },
+      { "type": "field", "network": "udp", "port": "443", "outboundTag": "block" }
+    ]
+  }
+}
+EOF
+  chmod 644 "$XR_CONF"
+  xr_traffic_save
+  if (( n == 0 )); then
+    systemctl stop xray 2>/dev/null
+  else
+    systemctl enable xray >/dev/null 2>&1
+    systemctl restart xray 2>/dev/null
+  fi
+  return 0
+}
+
+# suma los contadores actuales de Xray al acumulado ($XR_DIR/traffic) y los
+# pone en 0; se llama antes de cada reinicio de xray para no perder el consumo
+xr_traffic_save(){
+  xr_on || return 0
+  local js; js=$(/usr/local/bin/xray api statsquery --server=127.0.0.1:$XR_API -pattern 'user>>>' -reset 2>/dev/null) || return 0
+  python3 - "$XR_DIR/traffic" "$js" <<'PY2'
+import json, sys
+path, js = sys.argv[1], sys.argv[2]
+tot = {}
+try:
+    for l in open(path):
+        p = l.split()
+        if len(p) == 3: tot[p[0]] = [int(p[1]), int(p[2])]
+except OSError:
+    pass
+try:
+    stats = json.loads(js).get('stat', [])
+except ValueError:
+    stats = []
+for s in stats:
+    n = s.get('name', '').split('>>>')
+    if len(n) == 4 and n[2] == 'traffic':
+        t = tot.setdefault(n[1], [0, 0])
+        t[0 if n[3] == 'uplink' else 1] += int(s.get('value', 0))
+with open(path, 'w') as f:
+    for k, (u, d) in tot.items():
+        f.write(f"{k} {u} {d}\n")
+PY2
+}
+
+# filas para el monitor: "nombre ips_online MB_total vencida(0/1)"
+xr_monitor_rows(){
+  python3 - "$XR_USERS" "$XR_DIR/traffic" "$XR_API" "$(date +%Y-%m-%d)" <<'PY2'
+import json, subprocess, sys
+users, tpath, api, hoy = sys.argv[1:5]
+srv = '--server=127.0.0.1:' + api
+def q(*a):
+    try:
+        return json.loads(subprocess.run(['/usr/local/bin/xray', 'api', *a, srv],
+                          capture_output=True, text=True, timeout=3).stdout or '{}')
+    except Exception:
+        return {}
+tot = {}
+try:
+    for l in open(tpath):
+        p = l.split()
+        if len(p) == 3: tot[p[0]] = int(p[1]) + int(p[2])
+except OSError:
+    pass
+for s in q('statsquery', '-pattern', 'user>>>').get('stat', []):
+    n = s.get('name', '').split('>>>')
+    if len(n) == 4 and n[2] == 'traffic':
+        tot[n[1]] = tot.get(n[1], 0) + int(s.get('value', 0))
+try:
+    rows = [l.split() for l in open(users) if l.strip()]
+except OSError:
+    rows = []
+for r in rows:
+    name, exp = r[0], (r[2] if len(r) > 2 else '')
+    on = int(q('statsonline', '-email', name).get('stat', {}).get('value', 0))
+    print(name, on, tot.get(name, 0) // 1048576, 1 if exp and exp < hoy else 0)
+PY2
+}
+
+xray_link(){
+  # args: nombre uuid host puerto [ws|httpupgrade]
+  local name="$1" uuid="$2" host="$3" port="$4" t="${5:-ws}" p
+  p=$(xr_path); [[ "$t" == "httpupgrade" ]] && p="$p-hu"
+  p=$(echo "$p" | sed 's#/#%2F#g')
+  echo "vless://$uuid@$host:$port?encryption=none&security=none&type=$t&host=$host&path=$p#$name"
+}
+
+xray_ws_port(){
+  systemctl list-units 'jgx-ws@*' --state=active --no-legend 2>/dev/null | grep -oP 'jgx-ws@\K[0-9]+' | sort -n | head -1
+}
+
+xray_show(){
+  local name="$1" uuid="$2" exp="$3" ip host wsp
+  ip=$(get_ip); host=$(cat "$DIR/domain" 2>/dev/null); wsp=$(xray_ws_port)
+  echo -e "\n${WHITE}Cuenta V2Ray: ${GREEN}$name${NC}   vence ${GREEN}${exp:-nunca}${NC}"
+  echo -e " UUID: ${CYAN}$uuid${NC}"
+  if [[ -z "$wsp" ]]; then
+    echo -e "${RED} No hay WebSocket activo: activalo en Modo de conexion -> 05 (ej. puerto 80).${NC}"
+    return
+  fi
+  echo -e "\n ${WHITE}WebSocket${NC} ${GRAY}(ruta $(xr_path))${NC}"
+  [[ -n "$host" ]] && echo -e " Dominio: ${GREEN}$(xray_link "$name" "$uuid" "$host" "$wsp")${NC}"
+  echo -e " IP:      ${GREEN}$(xray_link "$name" "$uuid" "$ip" "$wsp")${NC}"
+  echo -e "\n ${WHITE}HTTPUpgrade${NC} ${GRAY}(mas liviano; ruta $(xr_path)-hu)${NC}"
+  [[ -n "$host" ]] && echo -e " Dominio: ${GREEN}$(xray_link "$name" "$uuid" "$host" "$wsp" httpupgrade)${NC}"
+  echo -e " IP:      ${GREEN}$(xray_link "$name" "$uuid" "$ip" "$wsp" httpupgrade)${NC}"
+  echo -e "\n ${GRAY}En HTTP Custom: modo V2Ray, pega el link. Para tu payload/bug host,"
+  echo -e " cambia el campo 'host' (Host del WebSocket) por el que uses.${NC}"
+}
+
+xray_mgr(){
+  while true; do
+    banner "XRAY (VLESS + WEBSOCKET)"
+    if [[ ! -x /usr/local/bin/xray ]]; then
+      echo -e " Estado: ${RED}NO INSTALADO${NC}\n"
+      echo -e " VLESS sobre WebSocket: mismo puerto, dominio y payload que el WS de"
+      echo -e " siempre, pero sin SSH en el medio. Suele andar mas rapido."
+      echo -e " ${GRAY}Se usa con el modo V2Ray de HTTP Custom (link vless://).${NC}\n"
+      echo -e "${YELLOW}[1]${NC} Instalar Xray"
+      echo -e "${YELLOW}[0]${NC} Volver"
+      echo ""; read -rp "Opcion: " o
+      case $o in
+        1)
+          echo -e "\n${YELLOW}Instalando Xray (instalador oficial XTLS)...${NC}"
+          if bash -c "$(curl -fsSL "$XR_INSTALLER")" @ install --without-geodata >/dev/null 2>&1 && [[ -x /usr/local/bin/xray ]]; then
+            mkdir -p "$XR_DIR"; touch "$XR_USERS"
+            [[ -s "$XR_DIR/path" ]] || echo "/jgx$(tr -dc 'a-z0-9' </dev/urandom | head -c 10)" > "$XR_DIR/path"
+            chmod 600 "$XR_DIR/path" "$XR_USERS" 2>/dev/null
+            # el proxy WS (corre como root) lee la ruta; reiniciarlo toma la version nueva
+            for u in $(systemctl list-units 'jgx-ws@*' --state=active --no-legend 2>/dev/null | awk '{print $1}'); do systemctl restart "$u"; done
+            # vencimientos: una pasada diaria saca del config las cuentas vencidas
+            cat > /etc/systemd/system/jgx-xray-exp.service <<UNIT
+[Unit]
+Description=JgXeinz Xray - quitar cuentas vencidas
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/menu --xray-apply
+UNIT
+            cat > /etc/systemd/system/jgx-xray-exp.timer <<UNIT
+[Unit]
+Description=JgXeinz Xray - vencimientos diarios
+[Timer]
+OnCalendar=*-*-* 00:05:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
+            systemctl daemon-reload
+            systemctl enable --now jgx-xray-exp.timer >/dev/null 2>&1
+            xray_apply
+            echo -e "${GREEN}Xray instalado. Ahora crea una cuenta (opcion 1).${NC}"
+          else
+            echo -e "${RED}No se pudo instalar Xray (sin internet?).${NC}"
+          fi
+          pause;;
+        0) break;;
+        *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
+      esac
+      continue
+    fi
+
+    local hoy; hoy=$(date +%Y-%m-%d)
+    if xr_on; then echo -e " Estado: ${GREEN}ACTIVO${NC}"; else echo -e " Estado: ${YELLOW}sin cuentas vigentes${NC}"; fi
+    echo -e " Puerto: ${GREEN}$(xray_ws_port || true)${NC} ${GRAY}(el del WebSocket)${NC}   Ruta: ${GRAY}$(xr_path)${NC}\n"
+    printf " ${WHITE}%-4s %-14s %-12s %s${NC}\n" "#" "CUENTA" "VENCE" "DIAS"
+    mapfile -t xu < <(grep -v '^$' "$XR_USERS" 2>/dev/null)
+    local i=1 l name uuid exp d
+    for l in "${xu[@]}"; do
+      read -r name uuid exp <<< "$l"
+      d=$(( ( $(date -d "$exp" +%s 2>/dev/null || date +%s) - $(date -d "$hoy" +%s) ) / 86400 ))
+      if [[ "$exp" < "$hoy" ]]; then
+        printf " ${YELLOW}[%s]${NC}  %-14s ${RED}%-12s %s${NC}\n" "$i" "$name" "$exp" "vencida"
+      else
+        printf " ${YELLOW}[%s]${NC}  %-14s %-12s %s\n" "$i" "$name" "$exp" "$d"
+      fi
+      i=$((i+1))
+    done
+    [[ ${#xu[@]} -eq 0 ]] && echo -e " ${GRAY}(sin cuentas)${NC}"
+    echo ""
+    echo -e "${YELLOW}[1]${NC} Crear cuenta        ${YELLOW}[4]${NC} Renovar (sumar dias)"
+    echo -e "${YELLOW}[2]${NC} Ver link de cuenta  ${YELLOW}[5]${NC} Ver log"
+    echo -e "${YELLOW}[3]${NC} Quitar cuenta       ${YELLOW}[6]${NC} ${RED}Desinstalar Xray${NC}"
+    echo -e "${YELLOW}[0]${NC} Volver"
+    echo ""; read -rp "Opcion: " o
+    case $o in
+      1)
+        read -rp "Nombre de la cuenta: " name
+        valid_user "$name" || { echo -e "${RED}Nombre invalido (minusculas, numeros, - o _)${NC}"; pause; continue; }
+        grep -q "^$name " "$XR_USERS" && { echo -e "${RED}Ya existe${NC}"; pause; continue; }
+        read -rp "Dias de validez [30]: " dias; [[ -z "$dias" ]] && dias=30
+        [[ "$dias" =~ ^[0-9]+$ ]] || { echo -e "${RED}Dias invalidos${NC}"; pause; continue; }
+        uuid=$(cat /proc/sys/kernel/random/uuid); exp=$(date -d "+$dias days" +%Y-%m-%d)
+        echo "$name $uuid $exp" >> "$XR_USERS"
+        xray_apply
+        echo -e "\n${GREEN}Cuenta creada${NC}"; xray_show "$name" "$uuid" "$exp"; pause;;
+      2|3|4)
+        read -rp "Numero de cuenta: " s
+        [[ "$s" =~ ^[0-9]+$ && $s -ge 1 && $s -le ${#xu[@]} ]] || { echo -e "${RED}Invalido${NC}"; pause; continue; }
+        read -r name uuid exp <<< "${xu[$((s-1))]}"
+        if [[ $o == 2 ]]; then
+          xray_show "$name" "$uuid" "$exp"
+        elif [[ $o == 3 ]]; then
+          sed -i "/^$name /d" "$XR_USERS"; xray_apply
+          sed -i "/^$name /d" "$XR_DIR/traffic" 2>/dev/null
+          echo -e "${GREEN}Cuenta $name quitada${NC}"
+        else
+          read -rp "Dias a sumar: " dias
+          [[ "$dias" =~ ^[0-9]+$ ]] || { echo -e "${RED}Dias invalidos${NC}"; pause; continue; }
+          local base="$exp"; [[ "$exp" < "$hoy" ]] && base="$hoy"
+          local nexp; nexp=$(date -d "$base +$dias days" +%Y-%m-%d)
+          sed -i "s/^$name $uuid .*/$name $uuid $nexp/" "$XR_USERS"; xray_apply
+          echo -e "${GREEN}$name vence ahora el $nexp${NC}"
+        fi
+        pause;;
+      5) echo ""; journalctl -u xray -n 30 --no-pager 2>/dev/null; pause;;
+      6)
+        read -rp "Desinstalar Xray y borrar sus cuentas? [s/n]: " r
+        if [[ "$r" =~ ^[sS]$ ]]; then
+          systemctl disable --now jgx-xray-exp.timer >/dev/null 2>&1
+          rm -f /etc/systemd/system/jgx-xray-exp.timer /etc/systemd/system/jgx-xray-exp.service
+          bash -c "$(curl -fsSL "$XR_INSTALLER")" @ remove --purge >/dev/null 2>&1
+          rm -rf "$XR_DIR"; systemctl daemon-reload
+          echo -e "${GREEN}Xray desinstalado${NC}"
+        fi
+        pause;;
+      0) break;;
+      *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
     esac
   done
 }
@@ -779,6 +1240,10 @@ modo_conexion(){
     p_bad=$(systemctl list-units 'jgx-badvpn@*' --state=active --no-legend 2>/dev/null | grep -oP 'jgx-badvpn@\K[0-9]+' | sort -n | paste -sd, - | sed 's/,/, /g')
     pgrep -x badvpn-udpgw >/dev/null && on_bad=1
     [[ -n "$p_bad" ]] && p_bad="$p_bad ${GRAY}(local)${NC}"
+    local on_udpc=0 p_udpc=""
+    udpc_on && { on_udpc=1; p_udpc="1-65535${GRAY}/udp${NC}"; }
+    local on_xr=0 p_xr=""
+    xr_on && { on_xr=1; p_xr="$(xray_ws_port)${GRAY} (via WS)${NC}"; }
 
     local ip host; ip=$(get_ip); host=$(cat "$DIR/domain" 2>/dev/null)
     printf " ${GRAY}%-7s${NC}%s" "IP" "$ip"
@@ -794,6 +1259,8 @@ modo_conexion(){
     crow "07" "SSLH MULTIPLEX"   $on_sslh   "$p_sslh"
     printf " ${YELLOW}[%s]${NC} %-19s" "08" "SLOWDNS"; echo -e "${CYAN}proximamente${NC}"
     crow "09" "BADVPN UDPGW"     $on_bad    "$p_bad"
+    crow "10" "UDP CUSTOM"       $on_udpc   "$p_udpc"
+    crow "11" "XRAY VLESS (WS)"  $on_xr     "$p_xr"
     echo -e " ${YELLOW}[00]${NC} Volver"
     hr
     echo -e " ${GRAY}Los puertos publicos hay que abrirlos en AWS; los (local) no.${NC}"
@@ -808,6 +1275,8 @@ modo_conexion(){
       7|07) sslh_mgr;;
       8|08) echo -e "\n${CYAN}SlowDNS: lo armamos en una pasada dedicada${NC}"; sleep 2;;
       9|09) badvpn_mgr;;
+      10) udpc_mgr;;
+      11) xray_mgr;;
       0|00) break;;
       *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
     esac
@@ -888,13 +1357,62 @@ net.core.rmem_max=16777216
 net.core.wmem_max=16777216
 net.ipv4.tcp_rmem=4096 87380 16777216
 net.ipv4.tcp_wmem=4096 65536 16777216
+# menos cola en los sockets: el ping no se dispara cuando algo descarga
+net.ipv4.tcp_notsent_lowat=16384
+# no volver a arrancar lento despues de un rato sin trafico
+net.ipv4.tcp_slow_start_after_idle=0
+# detecta MTU chico (pasa mucho en 4G) y evita conexiones colgadas
+net.ipv4.tcp_mtu_probing=1
 EOF
   sysctl --system >/dev/null 2>&1
   local cc; cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
   echo -e "${GREEN}Optimizacion aplicada.${NC}"
   echo -e " Control de congestion: ${GREEN}$cc${NC}"
   [[ "$cc" == "bbr" ]] && echo -e " ${GREEN}BBR activo${NC}" || echo -e " ${YELLOW}BBR no se activo (kernel sin soporte)${NC}"
+  echo -e " Anti-lag con carga (notsent_lowat): ${GREEN}$(sysctl -n net.ipv4.tcp_notsent_lowat 2>/dev/null)${NC}"
+  echo -e " MTU probing (redes 4G): ${GREEN}$(sysctl -n net.ipv4.tcp_mtu_probing 2>/dev/null)${NC}"
   pause
+}
+
+swap_mgr(){
+  banner "SWAP (memoria extra en disco)"
+  local cur; cur=$(swapon --show=NAME,SIZE --noheadings 2>/dev/null)
+  if [[ -n "$cur" ]]; then
+    echo -e " Swap actual:\n${GREEN}$cur${NC}\n"
+  else
+    echo -e " Swap actual: ${RED}ninguno${NC}\n"
+  fi
+  echo -e " RAM: ${GREEN}$(free -h | awk '/Mem/{print $2}')${NC}   Disco libre: ${GREEN}$(df -h / | awk 'NR==2{print $4}')${NC}\n"
+  echo -e "${YELLOW}[1]${NC} Crear / cambiar swap"
+  echo -e "${YELLOW}[2]${NC} Quitar swap del panel"
+  echo -e "${YELLOW}[0]${NC} Volver"
+  echo ""; read -rp "Opcion: " o
+  case $o in
+    1)
+      read -rp "Tamano en GB [2]: " gb
+      [[ -z "$gb" ]] && gb=2
+      [[ "$gb" =~ ^[1-8]$ ]] || { echo -e "${RED}Pone un numero de 1 a 8${NC}"; pause; return; }
+      local libre; libre=$(df -BG / | awk 'NR==2{gsub("G","",$4); print $4}')
+      (( libre > gb + 2 )) || { echo -e "${RED}No hay disco suficiente (libre: ${libre}G)${NC}"; pause; return; }
+      echo -e "\n${YELLOW}Creando swap de ${gb}G...${NC}"
+      swapoff /swapfile-jgx 2>/dev/null; rm -f /swapfile-jgx
+      fallocate -l "${gb}G" /swapfile-jgx 2>/dev/null || dd if=/dev/zero of=/swapfile-jgx bs=1M count=$((gb*1024)) status=none
+      chmod 600 /swapfile-jgx
+      mkswap /swapfile-jgx >/dev/null 2>&1 && swapon /swapfile-jgx 2>/dev/null
+      grep -q '^/swapfile-jgx ' /etc/fstab || echo '/swapfile-jgx none swap sw 0 0' >> /etc/fstab
+      # usar swap solo cuando haga falta (no pasar todo al disco)
+      echo 'vm.swappiness=10' > /etc/sysctl.d/98-jgx-swap.conf
+      sysctl -w vm.swappiness=10 >/dev/null 2>&1
+      swapon --show=NAME --noheadings 2>/dev/null | grep -q swapfile-jgx \
+        && echo -e "${GREEN}Swap de ${gb}G activo (sobrevive reinicios)${NC}" \
+        || echo -e "${RED}No se pudo activar el swap${NC}"
+      pause;;
+    2)
+      swapoff /swapfile-jgx 2>/dev/null; rm -f /swapfile-jgx /etc/sysctl.d/98-jgx-swap.conf
+      sed -i '\|^/swapfile-jgx |d' /etc/fstab
+      echo -e "\n${GREEN}Swap del panel quitado${NC}"; pause;;
+    0) :;;
+  esac
 }
 
 editar_banner(){
@@ -1092,7 +1610,7 @@ importar_usuarios(){
 
 estado_servicios(){
   banner "ESTADO DE SERVICIOS"
-  local svcs=(ssh fail2ban squid openvpn@server stunnel4 sslh jgx-dropbear jgx-limiter jgx-userbanner)
+  local svcs=(ssh fail2ban squid openvpn@server stunnel4 sslh jgx-dropbear jgx-udpcustom xray jgx-adguard jgx-limiter jgx-userbanner)
   for s in "${svcs[@]}"; do
     if systemctl is-active --quiet "$s" 2>/dev/null; then
       printf " %-18s ${GREEN}%s${NC}\n" "$s" "ACTIVO"
@@ -1135,10 +1653,12 @@ desinstalar(){
   for u in $(systemctl list-units 'jgx-ws@*' 'jgx-badvpn@*' --all --no-legend 2>/dev/null | awk '{print $1}'); do
     systemctl disable --now "$u" 2>/dev/null
   done
-  systemctl disable --now jgx-limiter jgx-ws jgx-badvpn jgx-userbanner jgx-dropbear jgx-reboot.timer 2>/dev/null
+  agh_redir_del 2>/dev/null
+  systemctl disable --now jgx-limiter jgx-ws jgx-badvpn jgx-userbanner jgx-dropbear jgx-reboot.timer jgx-udpcustom jgx-xray-exp.timer xray jgx-adguard 2>/dev/null
+  "$UDPC_DIR/clean.sh" 2>/dev/null
   rm -f /etc/systemd/system/jgx-ws@.service /etc/systemd/system/jgx-badvpn@.service \
         /etc/systemd/system/jgx-badvpn.service /etc/systemd/system/jgx-limiter.service \
-        /etc/systemd/system/jgx-userbanner.service /etc/systemd/system/jgx-dropbear.service         /etc/systemd/system/jgx-reboot.timer /etc/systemd/system/jgx-reboot.service
+        /etc/systemd/system/jgx-userbanner.service /etc/systemd/system/jgx-dropbear.service         /etc/systemd/system/jgx-reboot.timer /etc/systemd/system/jgx-reboot.service /etc/systemd/system/jgx-udpcustom.service
   systemctl daemon-reload
 
   rm -f /etc/ssh/sshd_config.d/10-jgxeinz-banner.conf
@@ -1315,6 +1835,234 @@ UNIT
   done
 }
 
+# --------------------------------------------------------------
+#  ADGUARD HOME (DNS con bloqueo de publicidad)
+# --------------------------------------------------------------
+# Corre en el VPS como servidor DNS con filtrado. Todo el trafico del tunel
+# (SSH y V2Ray) sale por el VPS, asi que redirigimos el puerto 53 hacia
+# AdGuard y queda sin publicidad en TODOS los dispositivos, sin tocar nada
+# en cada uno. Escucha solo en 127.0.0.1 (no es un DNS abierto a internet).
+AGH_DIR="$DIR/adguard"
+AGH_BIN="$AGH_DIR/AdGuardHome"
+AGH_YAML="$AGH_DIR/AdGuardHome.yaml"
+AGH_WEB="3000"            # panel web (solo local, se ve por tunel SSH)
+AGH_DNS="5353"            # DNS interno (solo local)
+AGH_USR="jgx-adguard"     # usuario propio: se excluye del redirect para que no haga bucle
+AGH_VER="v0.107.79"
+AGH_URL="https://github.com/AdguardTeam/AdGuardHome/releases/download/$AGH_VER/AdGuardHome_linux_amd64.tar.gz"
+AGH_SHA="c48f4a43000665484c5ec28177de11a004759b620dae8f77b2aabefc9ef3687f"
+
+agh_on(){ systemctl is-active --quiet jgx-adguard 2>/dev/null; }
+
+# hay redirect de DNS activo?
+agh_redir_on(){ iptables -t nat -C OUTPUT -p udp --dport 53 ! -d 127.0.0.0/8 -m owner ! --uid-owner "$AGH_USR" -j REDIRECT --to-ports "$AGH_DNS" 2>/dev/null; }
+
+agh_redir_add(){
+  local p
+  for p in udp tcp; do
+    iptables -t nat -C OUTPUT -p $p --dport 53 ! -d 127.0.0.0/8 -m owner ! --uid-owner "$AGH_USR" -j REDIRECT --to-ports "$AGH_DNS" 2>/dev/null \
+      || iptables -t nat -A OUTPUT -p $p --dport 53 ! -d 127.0.0.0/8 -m owner ! --uid-owner "$AGH_USR" -j REDIRECT --to-ports "$AGH_DNS"
+  done
+  command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1
+}
+
+agh_redir_del(){
+  local p
+  for p in udp tcp; do
+    while iptables -t nat -C OUTPUT -p $p --dport 53 ! -d 127.0.0.0/8 -m owner ! --uid-owner "$AGH_USR" -j REDIRECT --to-ports "$AGH_DNS" 2>/dev/null; do
+      iptables -t nat -D OUTPUT -p $p --dport 53 ! -d 127.0.0.0/8 -m owner ! --uid-owner "$AGH_USR" -j REDIRECT --to-ports "$AGH_DNS"
+    done
+  done
+  command -v netfilter-persistent >/dev/null && netfilter-persistent save >/dev/null 2>&1
+}
+
+# curl autenticado a la API local de AdGuard
+agh_api(){ curl -s -m 5 -u "$(cat "$AGH_DIR/cred" 2>/dev/null)" "http://127.0.0.1:$AGH_WEB$1"; }
+
+agh_install(){
+  [[ "$(uname -m)" == "x86_64" ]] || { echo -e "${RED}AdGuard solo en x86_64${NC}"; return 1; }
+  command -v iptables >/dev/null || { apt-get install -y -qq iptables >/dev/null 2>&1; }
+  # paquete para cambiar la contrasena del panel (bcrypt); si no esta, igual sirve
+  command -v htpasswd >/dev/null || apt-get install -y -qq apache2-utils >/dev/null 2>&1
+  id -u "$AGH_USR" >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d "$AGH_DIR" "$AGH_USR" 2>/dev/null
+  mkdir -p "$AGH_DIR"
+  if [[ ! -f "$AGH_BIN" ]]; then
+    # si quedo una carpeta 'AdGuardHome' de un intento anterior, la limpiamos
+    [[ -d "$AGH_BIN" ]] && rm -rf "$AGH_BIN"
+    echo -e "${YELLOW}Descargando AdGuard Home $AGH_VER...${NC}"
+    curl -fsSL "$AGH_URL" -o "$AGH_DIR/agh.tgz" || { echo -e "${RED}No se pudo descargar${NC}"; return 1; }
+    if ! echo "$AGH_SHA  $AGH_DIR/agh.tgz" | sha256sum -c --status; then
+      rm -f "$AGH_DIR/agh.tgz"; echo -e "${RED}El binario no coincide (sha256). Cancelado.${NC}"; return 1
+    fi
+    # el .tar.gz guarda todo bajo ./AdGuardHome/ ; extraemos y dejamos el binario en su sitio
+    tar -xzf "$AGH_DIR/agh.tgz" -C "$AGH_DIR" 2>/dev/null
+    src=$(find "$AGH_DIR" -type f -name AdGuardHome 2>/dev/null | head -1)
+    if [[ -n "$src" && "$src" != "$AGH_BIN" ]]; then
+      mv -f "$src" "$AGH_DIR/.aghbin" && rm -rf "$AGH_DIR/AdGuardHome" && mv -f "$AGH_DIR/.aghbin" "$AGH_BIN"
+    fi
+    rm -f "$AGH_DIR/agh.tgz"
+    chmod 755 "$AGH_BIN" 2>/dev/null
+    [[ -f "$AGH_BIN" && -x "$AGH_BIN" ]] || { echo -e "${RED}No se pudo extraer el binario${NC}"; return 1; }
+  fi
+  cat > /etc/systemd/system/jgx-adguard.service <<EOF
+[Unit]
+Description=JgXeinz AdGuard Home
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=$AGH_USR
+WorkingDirectory=$AGH_DIR
+ExecStart=$AGH_BIN --no-check-update -c $AGH_YAML -w $AGH_DIR -h 127.0.0.1 -p $AGH_WEB
+Restart=always
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+EOF
+  chown -R "$AGH_USR":"$AGH_USR" "$AGH_DIR"
+  systemctl daemon-reload
+  return 0
+}
+
+# primer arranque: configura por la API (usuario/clave, DNS en 5353) y escribe el yaml.
+# AdGuard exige correr como root en su PRIMER arranque (chequeo de permisos), asi
+# que lo configuramos como root y recien despues lo levantamos como usuario propio.
+agh_setup(){
+  local pass="$1"
+  systemctl stop jgx-adguard 2>/dev/null
+  # si ya quedo configurado de antes, arranca directo como usuario sin privilegios
+  if [[ -f "$AGH_YAML" ]] && grep -q 'schema_version' "$AGH_YAML"; then
+    chown -R "$AGH_USR":"$AGH_USR" "$AGH_DIR" 2>/dev/null
+    systemctl enable --now jgx-adguard >/dev/null 2>&1; sleep 2
+    agh_on && return 0
+    echo -e "${RED}AdGuard no arranco (opcion 4)${NC}"; return 1
+  fi
+  # primer arranque COMO ROOT, en segundo plano, solo para configurarlo por la API
+  "$AGH_BIN" --no-check-update -c "$AGH_YAML" -w "$AGH_DIR" -h 127.0.0.1 -p "$AGH_WEB" >/dev/null 2>&1 &
+  local pid=$! i ok=""
+  for i in $(seq 1 20); do
+    curl -s -m 3 "http://127.0.0.1:$AGH_WEB/control/install/get_addresses" >/dev/null 2>&1 && { ok=1; break; }
+    sleep 1
+  done
+  if [[ -z "$ok" ]]; then
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    echo -e "${RED}AdGuard no respondio al arrancar${NC}"; return 1
+  fi
+  local body
+  body=$(printf '{"web":{"ip":"127.0.0.1","port":%s},"dns":{"ip":"127.0.0.1","port":%s},"username":"admin","password":"%s"}' "$AGH_WEB" "$AGH_DNS" "$pass")
+  curl -s -m 10 -X POST "http://127.0.0.1:$AGH_WEB/control/install/configure" -H 'Content-Type: application/json' -d "$body" >/dev/null 2>&1
+  sleep 2
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  echo "admin:$pass" > "$AGH_DIR/cred"; chmod 600 "$AGH_DIR/cred"
+  chown -R "$AGH_USR":"$AGH_USR" "$AGH_DIR" 2>/dev/null
+  if [[ ! -f "$AGH_YAML" ]] || ! grep -q 'schema_version' "$AGH_YAML"; then
+    echo -e "${RED}No se pudo configurar${NC}"; return 1
+  fi
+  # ahora si, servicio definitivo como usuario sin privilegios
+  systemctl enable --now jgx-adguard >/dev/null 2>&1; sleep 2
+  agh_on
+}
+
+agh_setpass(){
+  command -v htpasswd >/dev/null || { echo -e "${RED}Falta htpasswd (apache2-utils). Cambiala desde el panel web.${NC}"; return 1; }
+  local p h
+  read -rp "Nueva contrasena del panel AdGuard: " p
+  [[ ${#p} -lt 4 ]] && { echo -e "${RED}Muy corta${NC}"; return 1; }
+  h=$(htpasswd -nbBC 10 admin "$p" | cut -d: -f2)
+  [[ -z "$h" ]] && { echo -e "${RED}No se pudo generar${NC}"; return 1; }
+  systemctl stop jgx-adguard 2>/dev/null
+  # reemplaza el hash del usuario admin en el yaml
+  python3 - "$AGH_YAML" "$h" <<'PY2'
+import sys,re
+f,h=sys.argv[1],sys.argv[2]
+t=open(f).read()
+t=re.sub(r'(\n  - name: admin\n    password: )\S+', r'\g<1>'+h, t, count=1)
+open(f,'w').write(t)
+PY2
+  echo "admin:$p" > "$AGH_DIR/cred"; chmod 600 "$AGH_DIR/cred"; chown "$AGH_USR" "$AGH_DIR/cred" 2>/dev/null
+  chown "$AGH_USR":"$AGH_USR" "$AGH_YAML" 2>/dev/null
+  systemctl start jgx-adguard 2>/dev/null
+  echo -e "${GREEN}Contrasena actualizada${NC}"
+}
+
+adguard_mgr(){
+  while true; do
+    banner "ADGUARD (SIN PUBLICIDAD)"
+    local ip; ip=$(get_ip)
+    if [[ ! -f "$AGH_BIN" ]] || ! grep -q 'schema_version' "$AGH_YAML" 2>/dev/null; then
+      echo -e " Estado: ${RED}NO INSTALADO${NC}\n"
+      echo -e " Bloquea publicidad y rastreadores por DNS para ${WHITE}todos${NC} los"
+      echo -e " dispositivos conectados al tunel, sin instalar nada en cada uno."
+      echo -e " ${GRAY}El panel web queda solo en local; se ve por tunel SSH.${NC}\n"
+      echo -e "${YELLOW}[1]${NC} Instalar y activar"
+      echo -e "${YELLOW}[0]${NC} Volver"
+      echo ""; read -rp "Opcion: " o
+      case $o in
+        1)
+          read -rp "Contrasena para el panel AdGuard [admin / elegi una]: " p
+          [[ -z "$p" ]] && p="admin1234"
+          agh_install || { pause; continue; }
+          if agh_setup "$p"; then
+            agh_redir_add
+            echo -e "\n${GREEN}AdGuard activo. Ya navegas sin publicidad por el tunel.${NC}"
+            echo -e "${GRAY}Usuario: admin   Clave: $p (cambiala con la opcion 5)${NC}"
+          else
+            echo -e "\n${RED}No se pudo configurar. Mira el log (opcion 4).${NC}"
+          fi
+          pause;;
+        0) break;;
+        *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
+      esac
+      continue
+    fi
+
+    if agh_on; then echo -e " Servicio: ${GREEN}ACTIVO${NC}"; else echo -e " Servicio: ${RED}detenido${NC}"; fi
+    if agh_redir_on; then echo -e " Filtrado del tunel: ${GREEN}ON${NC} (DNS 53 -> AdGuard)"; else echo -e " Filtrado del tunel: ${RED}OFF${NC}"; fi
+    if agh_on; then
+      local js; js=$(agh_api /control/stats)
+      if [[ -n "$js" ]]; then
+        python3 - "$js" <<'PY2'
+import sys,json
+try: d=json.loads(sys.argv[1])
+except Exception: sys.exit()
+q=d.get('num_dns_queries',0); b=d.get('num_blocked_filtering',0)
+pct=(b*100//q) if q else 0
+print(f" Consultas: {q}   Bloqueadas: {b} ({pct}%)")
+PY2
+      fi
+    fi
+    echo ""
+    echo -e "${YELLOW}[1]${NC} $(agh_on && echo 'Reiniciar' || echo 'Activar')"
+    echo -e "${YELLOW}[2]${NC} $(agh_redir_on && echo 'Quitar filtrado del tunel' || echo 'Activar filtrado del tunel')"
+    echo -e "${YELLOW}[3]${NC} Como entrar al panel web"
+    echo -e "${YELLOW}[4]${NC} Ver log"
+    echo -e "${YELLOW}[5]${NC} Cambiar contrasena del panel"
+    echo -e "${YELLOW}[6]${NC} ${RED}Desactivar (apagar y quitar filtrado)${NC}"
+    echo -e "${YELLOW}[0]${NC} Volver"
+    echo ""; read -rp "Opcion: " o
+    case $o in
+      1) systemctl enable --now jgx-adguard >/dev/null 2>&1; systemctl restart jgx-adguard; sleep 1
+         agh_on && echo -e "${GREEN}OK${NC}" || echo -e "${RED}No arranco (opcion 4)${NC}"; pause;;
+      2) if agh_redir_on; then agh_redir_del; echo -e "${YELLOW}Filtrado quitado: el DNS vuelve a salir directo${NC}"
+         else agh_on || { echo -e "${RED}Primero activa el servicio${NC}"; pause; continue; }; agh_redir_add; echo -e "${GREEN}Filtrado activo${NC}"; fi; pause;;
+      3) echo -e "\n El panel esta en ${WHITE}127.0.0.1:$AGH_WEB${NC} del VPS (no abierto a internet)."
+         echo -e " Para verlo desde tu PC, abri un tunel SSH y entra a http://127.0.0.1:$AGH_WEB :\n"
+         echo -e "   ${CYAN}ssh -L $AGH_WEB:127.0.0.1:$AGH_WEB root@$ip${NC}\n"
+         echo -e " ${GRAY}En Termius/NPV: agregar 'Port Forwarding' local $AGH_WEB -> 127.0.0.1:$AGH_WEB.${NC}"
+         echo -e " ${GRAY}Usuario: admin${NC}"; pause;;
+      4) echo ""; journalctl -u jgx-adguard -n 30 --no-pager 2>/dev/null; pause;;
+      5) agh_setpass; pause;;
+      6) read -rp "Desactivar AdGuard? [s/n]: " r
+         if [[ "$r" =~ ^[sS]$ ]]; then
+           agh_redir_del
+           systemctl disable --now jgx-adguard >/dev/null 2>&1
+           echo -e "${GREEN}AdGuard desactivado. El DNS vuelve a la normalidad.${NC}"
+         fi; pause;;
+      0) break;;
+      *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
+    esac
+  done
+}
+
 herramientas(){
   while true; do
     banner "HERRAMIENTAS"
@@ -1328,7 +2076,9 @@ herramientas(){
     echo -e "${YELLOW}[8]${NC} Info de cuenta en el banner"
     echo -e "${YELLOW}[9]${NC} Speedtest del VPS"
     echo -e "${YELLOW}[10]${NC} Reiniciar VPS"
-    echo -e "${YELLOW}[11]${NC} ${RED}Desinstalar el panel${NC}"
+    echo -e "${YELLOW}[11]${NC} Swap (memoria extra)"
+    echo -e "${YELLOW}[12]${NC} AdGuard (DNS sin publicidad)"
+    echo -e "${YELLOW}[13]${NC} ${RED}Desinstalar el panel${NC}"
     echo -e "${YELLOW}[0]${NC} Volver"
     echo ""; read -rp "Opcion: " o
     case $o in
@@ -1342,7 +2092,9 @@ herramientas(){
       8) userbanner_mgr;;
       9) speedtest_run;;
       10) reiniciar_mgr;;
-      11) desinstalar;;
+      11) swap_mgr;;
+      12) adguard_mgr;;
+      13) desinstalar;;
       0) break;;
       *) echo -e "${RED}Opcion invalida${NC}"; sleep 1;;
     esac
@@ -1591,7 +2343,19 @@ actualizar(){
   if curl -H "Cache-Control: no-cache" -fsSL "$base/menu" -o /usr/bin/menu.new && [ -s /usr/bin/menu.new ]; then
     mv /usr/bin/menu.new /usr/bin/menu
     chmod +x /usr/bin/menu
-    curl -H "Cache-Control: no-cache" -fsSL "$base/proxy.py" -o "$PROXY" 2>/dev/null
+    local old_sum; old_sum=$(md5sum "$PROXY" 2>/dev/null | awk '{print $1}')
+    if curl -H "Cache-Control: no-cache" -fsSL "$base/proxy.py" -o "$PROXY.new" 2>/dev/null && [ -s "$PROXY.new" ]; then
+      mv "$PROXY.new" "$PROXY"
+      # si cambio el proxy, reiniciar los WebSocket para que tomen la version nueva
+      if [[ "$(md5sum "$PROXY" | awk '{print $1}')" != "$old_sum" ]]; then
+        for u in $(systemctl list-units 'jgx-ws@*' --state=active --no-legend 2>/dev/null | awk '{print $1}'); do
+          systemctl restart "$u" 2>/dev/null
+        done
+        echo -e "${YELLOW}Proxy WebSocket actualizado (las conexiones WS se reconectan solas).${NC}"
+      fi
+    else
+      rm -f "$PROXY.new"
+    fi
     echo -e "${GREEN}Panel actualizado. Reiniciando...${NC}"
     sleep 1
     exec /usr/bin/menu
@@ -1644,12 +2408,14 @@ header(){
     local es; es=$(date -d "$ed" +%s 2>/dev/null) || continue
     [[ -n "$es" && "$es" -lt "$now" ]] && exp=$((exp+1))
   done < "$DB"
-  local s_ws=0 s_drop=0 s_ovpn=0 s_ssl=0 s_bad=0 s_squid=0 s_lim=0
+  local s_ws=0 s_drop=0 s_ovpn=0 s_ssl=0 s_bad=0 s_squid=0 s_lim=0 s_udpc=0 s_xr=0
   [[ -n "$(systemctl list-units 'jgx-ws@*' --state=active --no-legend 2>/dev/null)" ]] && s_ws=1
   drop_on && s_drop=1
   systemctl is-active --quiet openvpn@server 2>/dev/null && s_ovpn=1
   systemctl is-active --quiet stunnel4 2>/dev/null && s_ssl=1
   pgrep -x badvpn-udpgw >/dev/null && s_bad=1
+  udpc_on && s_udpc=1
+  xr_on && s_xr=1
   systemctl is-active --quiet squid 2>/dev/null && s_squid=1
   systemctl is-active --quiet jgx-limiter 2>/dev/null && s_lim=1
 
@@ -1663,7 +2429,7 @@ header(){
   hr
   local exp_col=$GRAY; [[ $exp -gt 0 ]] && exp_col=$RED
   echo -e " ${GRAY}Usuarios${NC} ${WHITE}$users${NC}     ${GRAY}Online${NC} ${GREEN}$online${NC}     ${GRAY}Expirados${NC} ${exp_col}$exp${NC}"
-  echo -e " $(svc SSH 1)$(svc WS $s_ws)$(svc DROP $s_drop)$(svc OVPN $s_ovpn)$(svc SSL $s_ssl)$(svc SQUID $s_squid)$(svc BAD $s_bad)$(svc LIM $s_lim)"
+  echo -e " $(svc SSH 1)$(svc WS $s_ws)$(svc DROP $s_drop)$(svc OVPN $s_ovpn)$(svc SSL $s_ssl)$(svc SQUID $s_squid)$(svc BAD $s_bad)$(svc UDP $s_udpc)$(svc XRAY $s_xr)$(svc LIM $s_lim)"
   hr
 }
 
@@ -1677,6 +2443,12 @@ mrow(){
   [[ -n "$nR" ]] && echo -ne "${YELLOW}[$nR]${NC} ${lR}"
   echo ""
 }
+
+# modo no interactivo: lo usa el timer diario de vencimientos de Xray
+[[ "$1" == "--xray-apply" ]] && { xray_apply; exit 0; }
+
+# config de Xray de una version anterior (sin estadisticas): regenerarlo una vez
+[[ -x /usr/local/bin/xray && -f "$XR_CONF" ]] && ! grep -q '"httpupgrade"' "$XR_CONF" && xray_apply >/dev/null 2>&1
 
 # si el banner por usuario esta activo, su script queda al dia con esta version del panel
 systemctl is-enabled --quiet jgx-userbanner 2>/dev/null && userbanner_write
